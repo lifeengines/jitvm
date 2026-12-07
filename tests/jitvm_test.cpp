@@ -1,6 +1,7 @@
 #include <jitvm/jitvm.h>
 #include <jitvm/jitvm_x86.h>
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <windows.h>
 #else
 #include <setjmp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -27,7 +29,11 @@
 #endif
 #else
 #define NOINLINE __attribute__((noinline))
+#if defined(__i386__)
+#define GUESTCALL __attribute__((fastcall))
+#else
 #define GUESTCALL
+#endif
 #endif
 
 struct NmRegs {
@@ -533,7 +539,11 @@ static void test_filter_encoding() {
 	REQUIRE(bytes_contain(out_bytes, 200, &match, sizeof(match)));
 	REQUIRE(bytes_contain(out_bytes, 200, &unmatch, sizeof(unmatch)));
 #endif
+#if defined(__x86_64__) && !defined(_WIN32)
+	REQUIRE(*(uint8_t*)jitvm_x86_range_filter_proc(out_range) == 0x65);
+#else
 	REQUIRE(*(uint8_t*)jitvm_x86_range_filter_proc(out_range) == 0x9C);
+#endif
 	jitvm_x86_range_filter_destroy(in_range);
 	jitvm_x86_range_filter_destroy(out_range);
 }
@@ -1027,8 +1037,12 @@ static void test_relocated_operands() {
 	REQUIRE((uint32_t)g_last_vm.rax == 13);
 	static const uint8_t kLeaRip[] = {0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3};
 	REQUIRE(diff_regs(kLeaRip, sizeof(kLeaRip), seed));
-	static const uint8_t kGs[] = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, 0xC3};
-	REQUIRE(diff_regs(kGs, sizeof(kGs), seed));
+#if defined(_WIN32)
+	static const uint8_t kSeg[] = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, 0xC3};
+#else
+	static const uint8_t kSeg[] = {0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xC3};
+#endif
+	REQUIRE(diff_regs(kSeg, sizeof(kSeg), seed));
 	static const uint8_t kEnterA[] = {0xC8, 0x10, 0x00, 0x00, 0x48, 0x89, 0xE0, 0xC9, 0xC3};
 	static const uint8_t kEnterB[] = {0xC8, 0x20, 0x00, 0x00, 0x48, 0x89, 0xE0, 0xC9, 0xC3};
 	REQUIRE(diff_regs(kEnterA, sizeof(kEnterA), seed));
@@ -1243,6 +1257,7 @@ static void test_call_rsp_disp() {
 #endif
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
 static bool exec_pair(void* code, const NmRegs& seed) {
 	NmRegs native = seed;
 	NmRegs vm = seed;
@@ -1273,11 +1288,18 @@ static bool exec_pair(void* code, const NmRegs& seed) {
 	return true;
 }
 
+#endif
+
 static void test_sib_rsi_r12() {
 #if defined(_M_X64) || defined(__x86_64__)
 	// user32+0x5D046: lea r12,[rip-0x5D04D] then movzx r14d,[rsi+r12+0xC8AE4]
 	const size_t span = 0x100000;
+#if defined(_WIN32)
 	uint8_t* mem = (uint8_t*)VirtualAlloc(nullptr, span, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#else
+	void* raw_mem = mmap(nullptr, span, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t* mem = (raw_mem == MAP_FAILED) ? nullptr : (uint8_t*)raw_mem;
+#endif
 	REQUIRE(mem != nullptr);
 	memset(mem, 0xA5, span);
 	static const uint8_t kUser[] = {
@@ -1302,17 +1324,37 @@ static void test_sib_rsi_r12() {
 	seed.rdi = 6;
 	seed.rsi = ~(uintptr_t)0;
 	if (!exec_pair(mem + code_off, seed)) {
-		VirtualFree(mem, 0, MEM_RELEASE);
+#if defined(_WIN32)
+	#if defined(_WIN32)
+	VirtualFree(mem, 0, MEM_RELEASE);
+#else
+	munmap(mem, span);
+#endif
+#else
+		munmap(mem, span);
+#endif
 		return;
 	}
 	REQUIRE(g_last_vm.rax == 0x3C);
 	seed.rdi = 0x800000000000400AULL;
 	if (!exec_pair(mem + code_off, seed)) {
-		VirtualFree(mem, 0, MEM_RELEASE);
+#if defined(_WIN32)
+	#if defined(_WIN32)
+	VirtualFree(mem, 0, MEM_RELEASE);
+#else
+	munmap(mem, span);
+#endif
+#else
+		munmap(mem, span);
+#endif
 		return;
 	}
 	REQUIRE(g_last_vm.rax == 0x12);
+#if defined(_WIN32)
 	VirtualFree(mem, 0, MEM_RELEASE);
+#else
+	munmap(mem, span);
+#endif
 
 	static const uint8_t kZx[] = {
 		0x46, 0x0F, 0xB6, 0xB4, 0x26, 0x20, 0x00, 0x00, 0x00,
@@ -1461,6 +1503,16 @@ static unsigned short host_raw_cw() {
 static void host_load_cw(unsigned short cw) {
 	__asm { fldcw cw }
 }
+#elif defined(__i386__)
+static unsigned short host_raw_cw() {
+	unsigned short cw = 0;
+	__asm__ volatile("fnstcw %0" : "=m"(cw));
+	return cw;
+}
+
+static void host_load_cw(unsigned short cw) {
+	__asm__ volatile("fldcw %0" : : "m"(cw));
+}
 #elif defined(_M_X64) || defined(__x86_64__)
 extern "C" void jitvm_host_fcw_save(unsigned short* out);
 extern "C" void jitvm_host_fcw_load(const unsigned short* in);
@@ -1477,7 +1529,7 @@ static void host_load_cw(unsigned short cw) {
 #endif
 
 static void test_host_fcw_preserved() {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64__)
+#if defined(_M_IX86) || defined(__i386__) || defined(_M_X64) || defined(__x86_64__)
 	// The guest loads 0x11223344 into the x87 control word (unmasking every
 	// exception). The control word of the calling thread must be the one from
 	// before the VM entry once the VM returns.
@@ -1501,6 +1553,113 @@ static void test_host_fcw_preserved() {
 #endif
 }
 
+static void test_red_zone_preserved() {
+#if defined(__x86_64__) && !defined(_WIN32)
+	// Write a 64-bit canary at [rsp-128] and [rsp-16], execute several instructions
+	// under on_inst + range filter, then read them back and XOR into RAX.
+	static const uint8_t kRedZone[] = {
+		0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // movabs rax, 0x8877665544332211
+		0x48, 0x89, 0x44, 0x24, 0x80,                               // mov [rsp-128], rax
+		0x48, 0xB9, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34, // movabs rcx, 0x3412FFEEDDCCBBAA
+		0x48, 0x89, 0x4C, 0x24, 0xF0,                               // mov [rsp-16], rcx
+		0x48, 0x31, 0xC0,                                           // xor rax, rax
+		0x48, 0x31, 0xC9,                                           // xor rcx, rcx
+		0x48, 0x8B, 0x44, 0x24, 0x80,                               // mov rax, [rsp-128]
+		0x48, 0x33, 0x44, 0x24, 0xF0,                               // xor rax, [rsp-16]
+		0xC3                                                        // ret
+	};
+	void* code = publish(kRedZone, sizeof(kRedZone));
+	REQUIRE(code != nullptr);
+	jitvm_x86_range_filter* filt = jitvm_x86_range_filter_create(
+		(uintptr_t)code, (uintptr_t)code + sizeof(kRedZone), 0);
+	REQUIRE(filt != nullptr);
+	jitvm_x86_range_filter_set_targets(filt, jitvm_default_filter(), jitvm_nofilter());
+	jitvm_set_filter(jitvm_x86_range_filter_proc(filt));
+	jitvm_set_inst_monitor(JITVM_MONITOR_ALL);
+	NmRegs seed;
+	fill_regs(&seed);
+	NmRegs native = seed;
+	NmRegs vm = seed;
+	REQUIRE(exec_native(code, &native) == 0);
+	REQUIRE(exec_vm(code, &vm, 0) == 0);
+	REQUIRE(!g_abort);
+	REQUIRE(same_regs(native, vm));
+	REQUIRE(vm.rax == (0x8877665544332211ULL ^ 0x3412FFEEDDCCBBAAULL));
+	restore_monitor();
+	jitvm_x86_range_filter_destroy(filt);
+#endif
+}
+
+#if !defined(_WIN32)
+static void* thread_bind_worker(void* arg) {
+	uintptr_t tag = (uintptr_t)arg;
+	for (int i = 0; i < 8; i++) {
+		if (!jitvm_bind_thread())
+			return (void*)1;
+		jitvm_set_data(tag + (uintptr_t)i);
+		if (jitvm_get_data() != tag + (uintptr_t)i)
+			return (void*)2;
+	}
+	return nullptr;
+}
+#endif
+
+static void test_multithread_bind() {
+#if !defined(_WIN32)
+	pthread_t th[4];
+	for (int i = 0; i < 4; i++) {
+		REQUIRE(pthread_create(&th[i], nullptr, thread_bind_worker, (void*)(uintptr_t)(0x1000 + i * 0x100)) == 0);
+	}
+	for (int i = 0; i < 4; i++) {
+		void* ret = nullptr;
+		REQUIRE(pthread_join(th[i], &ret) == 0);
+		REQUIRE(ret == nullptr);
+	}
+#endif
+}
+
+struct AllocatorCounts {
+	int allocated = 0;
+	int released = 0;
+};
+
+static void* track_allocate(size_t size, void* context) {
+	void* memory = malloc(size);
+	if (memory)
+		++static_cast<AllocatorCounts*>(context)->allocated;
+	return memory;
+}
+
+static void track_release(void* memory, void* context) {
+	++static_cast<AllocatorCounts*>(context)->released;
+	free(memory);
+}
+
+static void test_allocator() {
+	AllocatorCounts first, second;
+	jitvm_allocator allocator = {track_allocate, track_release, &first};
+	const jitvm_allocator incomplete = {track_allocate, nullptr, &second};
+	auto* default_filter = jitvm_x86_range_filter_create(0x1000, 0x2000, 0);
+	const int installed = jitvm_set_allocator(&allocator);
+	allocator.context = &second;
+	const int incomplete_accepted = jitvm_set_allocator(&incomplete);
+	auto* first_filter = jitvm_x86_range_filter_create(0x1000, 0x2000, 0);
+	const int replaced = jitvm_set_allocator(&allocator);
+	auto* second_filter = jitvm_x86_range_filter_create(0x1000, 0x2000, 0);
+	const int reset = jitvm_set_allocator(nullptr);
+	auto* reset_filter = jitvm_x86_range_filter_create(0x1000, 0x2000, 0);
+	const bool filters_created = default_filter && first_filter && second_filter && reset_filter;
+	jitvm_x86_range_filter_destroy(default_filter);
+	jitvm_x86_range_filter_destroy(second_filter);
+	jitvm_x86_range_filter_destroy(first_filter);
+	jitvm_x86_range_filter_destroy(reset_filter);
+	REQUIRE(installed && replaced && reset);
+	REQUIRE(!incomplete_accepted);
+	REQUIRE(filters_created);
+	REQUIRE(first.allocated == 2 && first.released == 2);
+	REQUIRE(second.allocated == 2 && second.released == 2);
+}
+
 static void run_test(const char* name, void (*fn)()) {
 	if (g_filter && !strstr(name, g_filter))
 		return;
@@ -1519,7 +1678,7 @@ static void run_test(const char* name, void (*fn)()) {
 }
 
 int main(int argc, char** argv) {
-	g_guest_stack_top = ((uintptr_t)g_guest_stack + sizeof(g_guest_stack)) & ~(uintptr_t)15;
+	g_guest_stack_top = ((uintptr_t)g_guest_stack + sizeof(g_guest_stack) - 0x400) & ~(uintptr_t)15;
 	g_guest_stack_top -= sizeof(void*);
 	if (argc > 1)
 		g_filter = argv[1];
@@ -1583,6 +1742,9 @@ int main(int argc, char** argv) {
 	run_test("mov_rsp_index_disp", test_mov_rsp_index_disp);
 	run_test("filter_live", test_filter_live);
 	run_test("host_fcw_preserved", test_host_fcw_preserved);
+	run_test("red_zone_preserved", test_red_zone_preserved);
+	run_test("multithread_bind", test_multithread_bind);
+	run_test("allocator", test_allocator);
 
 	printf("\njitvm tests: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed ? 1 : 0;

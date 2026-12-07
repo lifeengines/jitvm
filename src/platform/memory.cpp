@@ -1,5 +1,10 @@
 #include "platform/memory.hpp"
 
+#include <jitvm/jitvm.h>
+
+#include <atomic>
+#include <new>
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,19 +13,38 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <stdio.h>
 #include <unistd.h>
 #endif
 
 namespace jitvm {
 namespace {
 
+std::atomic_flag g_allocator_lock = ATOMIC_FLAG_INIT;
+jitvm_allocator g_allocator = {};
+
+struct alignas(max_align_t) AllocationHeader {
+	void (*release)(void*, void*);
+	void* context;
+};
+
+void lock_allocator() {
+	while (g_allocator_lock.test_and_set(std::memory_order_acquire)) {}
+}
+
 constexpr size_t kPage = 0x1000;
 constexpr size_t kGranule = 0x10000;
 constexpr size_t kCommitQuantum = 0x10000;
 constexpr int kMaxBlocks = 16;
+#if defined(JITVM_HOST_AARCH64) || defined(__aarch64__)
+// AArch64 B/BL encode a 26-bit signed word offset (±128MB); keep blocks within ±127MB.
+constexpr uintptr_t kReach = 0x07F00000;
+constexpr size_t kPreferred[] = {0x4000000, 0x1000000, 0x100000, 0x10000};
+#else
 // Stubs reach each other with rel32, so every block must sit inside this span.
 constexpr uintptr_t kReach = 0x7F000000;
 constexpr size_t kPreferred[] = {0x10000000, 0x4000000, 0x1000000, 0x100000, 0x10000};
+#endif
 
 size_t page_align(size_t n) {
 	return (n + kPage - 1) & ~(kPage - 1);
@@ -114,9 +138,69 @@ uint8_t* reserve_at(void* addr, size_t bytes) {
 #endif
 }
 
+#if defined(__linux__)
+uint8_t* reserve_near_linux(size_t bytes) {
+	uintptr_t lo_block = (uintptr_t)g_blocks[0]->base;
+	uintptr_t hi_block = lo_block + g_blocks[0]->reserved;
+	for (int i = 1; i < g_block_count; i++) {
+		uintptr_t b = (uintptr_t)g_blocks[i]->base;
+		uintptr_t e = b + g_blocks[i]->reserved;
+		if (b < lo_block)
+			lo_block = b;
+		if (e > hi_block)
+			hi_block = e;
+	}
+	uintptr_t min_addr = hi_block > kReach ? hi_block - kReach : 0x10000;
+	if (min_addr < 0x10000)
+		min_addr = 0x10000;
+	uintptr_t max_addr = lo_block + kReach;
+	if (max_addr < lo_block)
+		max_addr = ~(uintptr_t)0;
+
+	FILE* fp = fopen("/proc/self/maps", "r");
+	if (!fp)
+		return nullptr;
+	uintptr_t prev_end = 0x10000;
+	char line[512];
+	uint8_t* result = nullptr;
+	while (fgets(line, sizeof(line), fp)) {
+		unsigned long long s = 0, e = 0;
+		if (sscanf(line, "%llx-%llx", &s, &e) != 2)
+			continue;
+		uintptr_t gap_start = prev_end > min_addr ? prev_end : min_addr;
+		uintptr_t gap_end = (uintptr_t)s < max_addr ? (uintptr_t)s : max_addr;
+		if (gap_end > gap_start) {
+			uintptr_t slot = granule_up(gap_start);
+			if (slot >= gap_start && slot + bytes >= slot && slot + bytes <= gap_end && span_ok(slot, bytes)) {
+				result = reserve_at((void*)slot, bytes);
+				if (result)
+					break;
+			}
+		}
+		if ((uintptr_t)e > prev_end)
+			prev_end = (uintptr_t)e;
+		if (prev_end >= max_addr)
+			break;
+	}
+	if (!result && prev_end < max_addr) {
+		uintptr_t gap_start = prev_end > min_addr ? prev_end : min_addr;
+		uintptr_t slot = granule_up(gap_start);
+		if (slot >= gap_start && slot + bytes >= slot && slot + bytes <= max_addr && span_ok(slot, bytes))
+			result = reserve_at((void*)slot, bytes);
+	}
+	fclose(fp);
+	return result;
+}
+#endif
+
 uint8_t* reserve_near(size_t bytes) {
 	if (g_block_count == 0)
 		return reserve_at(nullptr, bytes);
+#if defined(__linux__)
+	uint8_t* mapped = reserve_near_linux(bytes);
+	if (mapped)
+		return mapped;
+#endif
 	uintptr_t anchor = (uintptr_t)g_blocks[0]->base;
 	uintptr_t up = (uintptr_t)g_blocks[g_block_count - 1]->base + g_blocks[g_block_count - 1]->reserved;
 	uintptr_t addr = granule_up(up);
@@ -186,14 +270,32 @@ uint8_t* reserve_near(size_t bytes) {
 }  // namespace
 
 void* mem_alloc(size_t size) {
-	void* p = malloc(size);
-	if (p)
-		memset(p, 0, size);
-	return p;
+	if (size > SIZE_MAX - sizeof(AllocationHeader))
+		return nullptr;
+	lock_allocator();
+	const jitvm_allocator allocator = g_allocator;
+	g_allocator_lock.clear(std::memory_order_release);
+
+	const size_t total = sizeof(AllocationHeader) + size;
+	void* base = allocator.allocate ? allocator.allocate(total, allocator.context) : malloc(total);
+	if (!base)
+		return nullptr;
+
+	// Remember the allocator that owns this allocation across reconfiguration.
+	auto* header = new (base) AllocationHeader{allocator.release, allocator.context};
+	void* data = header + 1;
+	memset(data, 0, size);
+	return data;
 }
 
 void mem_free(void* p) {
-	free(p);
+	if (!p)
+		return;
+	auto* header = static_cast<AllocationHeader*>(p) - 1;
+	if (header->release)
+		header->release(header, header->context);
+	else
+		free(header);
 }
 
 CodeBlock* code_reserve(size_t min_bytes) {
@@ -294,8 +396,14 @@ uint8_t* code_alloc(uint32_t size) {
 				size_t pad = align - (block->used % align);
 				if (block->committed - block->used < pad)
 					pad = block->committed - block->used;
+#if defined(JITVM_HOST_AARCH64) || defined(__aarch64__)
+				static const uint8_t kA64Nop[4] = {0x1F, 0x20, 0x03, 0xD5};
+				for (size_t n = 0; n < pad; n++)
+					block->base[block->used++] = (pad == 4) ? kA64Nop[n] : 0;
+#else
 				for (size_t n = 0; n < pad; n++)
 					block->base[block->used++] = 0x90;
+#endif
 			}
 			if (block->committed - block->used < size)
 				continue;
@@ -384,3 +492,12 @@ void code_flush(void* p, size_t n) {
 }
 
 }  // namespace jitvm
+
+extern "C" int jitvm_set_allocator(const jitvm_allocator* allocator) {
+	if (allocator && (!allocator->allocate || !allocator->release))
+		return 0;
+	jitvm::lock_allocator();
+	jitvm::g_allocator = allocator ? *allocator : jitvm_allocator{};
+	jitvm::g_allocator_lock.clear(std::memory_order_release);
+	return 1;
+}

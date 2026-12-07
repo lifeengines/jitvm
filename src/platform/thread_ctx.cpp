@@ -1,4 +1,5 @@
 #include "platform/thread_ctx.hpp"
+#include "platform/memory.hpp"
 
 #include <string.h>
 
@@ -8,6 +9,7 @@
 #include <intrin.h>
 #else
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -34,6 +36,7 @@ uint32_t ctx_base() {
 #endif
 }
 
+#if defined(_WIN32)
 uint32_t status_off() {
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 	return 0x1250;
@@ -44,16 +47,94 @@ uint32_t status_off() {
 #endif
 }
 
-#if !defined(_WIN32)
-thread_local uint8_t* g_block = nullptr;
+#endif
 
-uint8_t* ensure_block() {
-	if (!g_block) {
-		g_block = (uint8_t*)malloc(4096);
-		if (g_block)
-			memset(g_block, 0, 4096);
+#if defined(_WIN32)
+struct ThreadSlot {
+	int ready;
+	uint16_t fcw;
+};
+
+DWORD g_fls = FLS_OUT_OF_INDEXES;
+
+void WINAPI release_slot(void* data) {
+	mem_free(data);
+}
+
+DWORD slot_index() {
+	DWORD index = (DWORD)InterlockedCompareExchange(
+		reinterpret_cast<volatile LONG*>(&g_fls), (LONG)FLS_OUT_OF_INDEXES, (LONG)FLS_OUT_OF_INDEXES);
+	if (index != FLS_OUT_OF_INDEXES)
+		return index;
+	DWORD created = FlsAlloc(release_slot);
+	if (created == FLS_OUT_OF_INDEXES)
+		return FLS_OUT_OF_INDEXES;
+	DWORD prior = (DWORD)InterlockedCompareExchange(
+		reinterpret_cast<volatile LONG*>(&g_fls), (LONG)created, (LONG)FLS_OUT_OF_INDEXES);
+	if (prior != FLS_OUT_OF_INDEXES) {
+		FlsFree(created);
+		return prior;
 	}
-	return g_block;
+	return created;
+}
+
+ThreadSlot* thread_slot() {
+	DWORD index = slot_index();
+	if (index == FLS_OUT_OF_INDEXES)
+		return nullptr;
+	ThreadSlot* slot = (ThreadSlot*)FlsGetValue(index);
+	if (slot)
+		return slot;
+	slot = static_cast<ThreadSlot*>(mem_alloc(sizeof(ThreadSlot)));
+	if (!slot)
+		return nullptr;
+	if (!FlsSetValue(index, slot)) {
+		mem_free(slot);
+		return nullptr;
+	}
+	return slot;
+}
+#else
+struct PosixThreadSlot {
+	uint8_t* block;
+	int ready;
+	uint16_t fcw;
+};
+
+pthread_key_t g_key;
+pthread_once_t g_key_once = PTHREAD_ONCE_INIT;
+
+void release_posix_slot(void* data) {
+	PosixThreadSlot* slot = (PosixThreadSlot*)data;
+	if (!slot)
+		return;
+	free(slot->block);
+	free(slot);
+}
+
+void init_posix_key() {
+	pthread_key_create(&g_key, release_posix_slot);
+}
+
+PosixThreadSlot* posix_slot() {
+	pthread_once(&g_key_once, init_posix_key);
+	PosixThreadSlot* slot = (PosixThreadSlot*)pthread_getspecific(g_key);
+	if (slot)
+		return slot;
+	slot = (PosixThreadSlot*)calloc(1, sizeof(PosixThreadSlot));
+	if (!slot)
+		return nullptr;
+	slot->block = (uint8_t*)calloc(1, 4096);
+	if (!slot->block) {
+		free(slot);
+		return nullptr;
+	}
+	if (pthread_setspecific(g_key, slot) != 0) {
+		free(slot->block);
+		free(slot);
+		return nullptr;
+	}
+	return slot;
 }
 #endif
 
@@ -61,34 +142,44 @@ uint8_t* ensure_block() {
 
 int thread_bind() {
 #if defined(_WIN32)
-	static thread_local int ready = 0;
-	if (ready)
+	ThreadSlot* slot = thread_slot();
+	if (!slot)
+		return 0;
+	if (slot->ready)
 		return 1;
 	uint32_t base = ctx_base();
 	uint32_t step = (uint32_t)sizeof(void*);
 	for (uint32_t i = 0; i < 10; i++)
 		thread_store(base + i * step, 0);
-	ready = 1;
+	slot->ready = 1;
 	return 1;
 #elif defined(__x86_64__)
-	uint8_t* base = ensure_block();
-	if (!base)
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block)
 		return 0;
+	if (slot->ready)
+		return 1;
+	uint8_t* base = slot->block;
 #if defined(__linux__)
 	if (syscall(SYS_arch_prctl, ARCH_SET_GS, base) != 0)
 		return 0;
+	slot->ready = 1;
 	return 1;
 #elif defined(__APPLE__)
 	__asm__ volatile("wrfsbase %0" :: "r"(base));
+	slot->ready = 1;
 	return 1;
 #else
 	(void)base;
 	return 0;
 #endif
 #elif defined(__i386__) && defined(__linux__)
-	uint8_t* base = ensure_block();
-	if (!base)
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block)
 		return 0;
+	if (slot->ready)
+		return 1;
+	uint8_t* base = slot->block;
 	struct user_desc desc;
 	memset(&desc, 0, sizeof(desc));
 	desc.entry_number = (unsigned int)-1;
@@ -104,9 +195,46 @@ int thread_bind() {
 		return 0;
 	unsigned short sel = (unsigned short)((desc.entry_number << 3) | 3);
 	__asm__ volatile("mov %0, %%fs" :: "r"(sel));
+	slot->ready = 1;
+	return 1;
+#elif defined(__aarch64__)
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block)
+		return 0;
+	slot->ready = 1;
 	return 1;
 #else
 	return 0;
+#endif
+}
+
+void* thread_ctx_block() {
+#if defined(_WIN32)
+	return nullptr;
+#else
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block)
+		return nullptr;
+	slot->ready = 1;
+	return slot->block;
+#endif
+}
+
+uint16_t* thread_host_fcw() {
+#if defined(_WIN32)
+	ThreadSlot* slot = thread_slot();
+	if (!slot) {
+		static uint16_t fallback = 0;
+		return &fallback;
+	}
+	return &slot->fcw;
+#else
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot) {
+		static uint16_t fallback = 0;
+		return &fallback;
+	}
+	return &slot->fcw;
 #endif
 }
 
@@ -130,6 +258,13 @@ uintptr_t thread_load(uint32_t offset) {
 	uintptr_t addr = offset;
 	__asm__ volatile("movl %%fs:(%1), %0" : "=r"(value) : "r"(addr));
 	return value;
+#elif defined(__aarch64__)
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block || offset + sizeof(uintptr_t) > 4096)
+		return 0;
+	uintptr_t value = 0;
+	memcpy(&value, slot->block + offset, sizeof(value));
+	return value;
 #else
 	(void)offset;
 	return 0;
@@ -150,6 +285,11 @@ void thread_store(uint32_t offset, uintptr_t value) {
 #elif defined(__i386__)
 	uintptr_t addr = offset;
 	__asm__ volatile("movl %0, %%fs:(%1)" :: "r"(value), "r"(addr));
+#elif defined(__aarch64__)
+	PosixThreadSlot* slot = posix_slot();
+	if (!slot || !slot->block || offset + sizeof(uintptr_t) > 4096)
+		return;
+	memcpy(slot->block + offset, &value, sizeof(value));
 #else
 	(void)offset;
 	(void)value;

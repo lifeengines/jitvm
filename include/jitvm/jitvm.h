@@ -1,6 +1,7 @@
 #ifndef JITVM_JITVM_H
 #define JITVM_JITVM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -43,12 +44,14 @@ typedef enum jitvm_flag {
 } jitvm_flag;
 
 typedef struct jitvm_regs_x86 jitvm_regs_x86;
+typedef struct jitvm_regs_aarch64 jitvm_regs_aarch64;
 
 typedef struct jitvm_guest_state {
 	jitvm_machine machine;
 	uint32_t reserved;
 	union {
 		jitvm_regs_x86* x86;
+		jitvm_regs_aarch64* aarch64;
 	} regs;
 } jitvm_guest_state;
 
@@ -61,6 +64,20 @@ typedef struct jitvm_config {
 	jitvm_hook on_flow;
 	jitvm_hook on_exit;
 } jitvm_config;
+
+typedef struct jitvm_allocator {
+	void* (*allocate)(size_t size, void* context);
+	void (*release)(void* memory, void* context);
+	void* context;
+} jitvm_allocator;
+
+/* Install callbacks for internal data. Executable code and VM stacks use
+ * platform mappings. The callbacks must be thread-safe, and allocate must
+ * return memory aligned like malloc or NULL. They must remain callable with
+ * the supplied context until all their allocations have been freed.
+ * Returns 1 on success, or 0 for an incomplete pair. Pass NULL to restore
+ * malloc/free for future allocations. The callback table is copied. */
+int jitvm_set_allocator(const jitvm_allocator* allocator);
 
 jitvm_machine jitvm_host_machine(void);
 jitvm_enter_fn jitvm_init(const jitvm_config* cfg);

@@ -10,6 +10,8 @@ static bool host_supports(jitvm_machine machine) {
 	return machine == JITVM_MACHINE_X64;
 #elif defined(JITVM_HOST_X86)
 	return machine == JITVM_MACHINE_X86;
+#elif defined(JITVM_HOST_AARCH64)
+	return machine == JITVM_MACHINE_AARCH64;
 #else
 	(void)machine;
 	return false;
@@ -21,6 +23,8 @@ extern "C" jitvm_machine jitvm_host_machine(void) {
 	return JITVM_MACHINE_X64;
 #elif defined(JITVM_HOST_X86)
 	return JITVM_MACHINE_X86;
+#elif defined(JITVM_HOST_AARCH64)
+	return JITVM_MACHINE_AARCH64;
 #else
 	return JITVM_MACHINE_AARCH64;
 #endif

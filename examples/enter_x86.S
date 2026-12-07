@@ -45,7 +45,8 @@ CSYM(demo_run_vm):
 	push edi
 	mov CSYM(demo_saved_rsp), esp
 	mov esp, CSYM(demo_stack_top)
-	push offset CSYM(demo_vm_resume)
+	lea eax, [CSYM(demo_vm_resume)]
+	push eax
 	call CSYM(demo_load_regs)
 	jmp dword ptr [CSYM(demo_enter_proc)]
 
@@ -57,3 +58,7 @@ CSYM(demo_vm_resume):
 	pop ebp
 	pop ebx
 	ret
+
+#if defined(__linux__) && defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

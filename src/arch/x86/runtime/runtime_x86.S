@@ -33,24 +33,21 @@ CSYM(jitvm_link_entry):
 	push dword ptr fs:[ERR]
 	push dword ptr fs:[STATUS]
 #endif
-	sub esp, 0x220
-	lea eax, [esp+0x10]
-	and eax, -16
-	fxsave [eax]
+	mov ebx, esp
+	sub esp, 0x210
+	and esp, -16
+	fxsave [esp]
+	sub esp, 12
 #if defined(_WIN32)
 	push 0
-	call CSYM(jitvm_op_link)
-	add esp, 4
 #else
 	push CTX_TMP1
-	call CSYM(jitvm_op_link)
-	add esp, 4
 #endif
+	call CSYM(jitvm_op_link)
+	add esp, 16
 	mov fs:[CTX_TMP1], eax
-	lea ecx, [esp+0x10]
-	and ecx, -16
-	fxrstor [ecx]
-	add esp, 0x220
+	fxrstor [esp]
+	mov esp, ebx
 #if defined(_WIN32)
 	pop dword ptr fs:[STATUS]
 	pop dword ptr fs:[ERR]
@@ -68,15 +65,13 @@ CSYM(jitvm_ensure_entry):
 	push dword ptr fs:[ERR]
 	push dword ptr fs:[STATUS]
 #endif
-	sub esp, 0x220
-	lea eax, [esp+0x10]
-	and eax, -16
-	fxsave [eax]
+	mov ebx, esp
+	sub esp, 0x210
+	and esp, -16
+	fxsave [esp]
 	call CSYM(jitvm_ensure_stack)
-	lea ecx, [esp+0x10]
-	and ecx, -16
-	fxrstor [ecx]
-	add esp, 0x220
+	fxrstor [esp]
+	mov esp, ebx
 #if defined(_WIN32)
 	pop dword ptr fs:[STATUS]
 	pop dword ptr fs:[ERR]
@@ -84,3 +79,7 @@ CSYM(jitvm_ensure_entry):
 	popad
 	popfd
 	ret
+
+#if defined(__linux__) && defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

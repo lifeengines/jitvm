@@ -34,7 +34,7 @@
 #define ARG1 rdi
 #endif
 
-# rax = callee, rdx = rcx argument. Returns the callee's rax.
+# rax = callee, rdx = rcx/rdi argument. Returns the callee's rax.
 # Preserves x87/SSE/AVX across the call and restores rsp.
 jitvm_invoke_saved:
 	mov r10, rax
@@ -97,20 +97,18 @@ jitvm_invoke_saved:
 	mov rax, r10
 	ret
 invoke_fx:
+	mov rbx, rsp
 	sub rsp, 0x220
-	lea rax, [rsp+0x10]
-	and rax, -16
-	fxsave [rax]
+	and rsp, -16
+	fxsave [rsp]
 	mov rcx, r11
 	mov rdi, r11
-	sub rsp, 0x28
+	sub rsp, 0x20
 	call r10
 	mov r10, rax
-	add rsp, 0x28
-	lea rcx, [rsp+0x10]
-	and rcx, -16
-	fxrstor [rcx]
-	add rsp, 0x220
+	add rsp, 0x20
+	fxrstor [rsp]
+	mov rsp, rbx
 	mov rax, r10
 	ret
 
@@ -175,6 +173,10 @@ CSYM(jitvm_link_entry):
 	jmp SEG:[TMP1]
 
 CSYM(jitvm_ensure_entry):
+#if !defined(_WIN32)
+	# Preserve the 128-byte System V AMD64 Red Zone on the guest stack.
+	sub rsp, 128
+#endif
 	pushfq
 	push rax
 	push rcx
@@ -227,6 +229,9 @@ CSYM(jitvm_ensure_entry):
 	pop rcx
 	pop rax
 	popfq
+#if !defined(_WIN32)
+	add rsp, 128
+#endif
 	ret
 
 # void jitvm_host_fcw_save(unsigned short* out)
@@ -238,3 +243,7 @@ CSYM(jitvm_host_fcw_save):
 CSYM(jitvm_host_fcw_load):
 	fldcw word ptr [ARG1]
 	ret
+
+#if defined(__linux__) && defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

@@ -8,6 +8,7 @@
 #include <jitvm/jitvm_x86.h>
 
 #include <string.h>
+#include <new>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -33,7 +34,35 @@ struct Node {
 	uintptr_t* table;
 };
 
-std::vector<Node> g_nodes;
+template <typename T>
+struct DispatchAllocator {
+	using value_type = T;
+
+	DispatchAllocator() = default;
+	template <typename U>
+	DispatchAllocator(const DispatchAllocator<U>&) noexcept {}
+
+	T* allocate(size_t count) {
+		if (count > SIZE_MAX / sizeof(T))
+			throw std::bad_array_new_length();
+		void* memory = mem_alloc(count * sizeof(T));
+		if (!memory)
+			throw std::bad_alloc();
+		return static_cast<T*>(memory);
+	}
+
+	void deallocate(T* memory, size_t) noexcept {
+		mem_free(memory);
+	}
+
+	template <typename U>
+	bool operator==(const DispatchAllocator<U>&) const noexcept { return true; }
+
+	template <typename U>
+	bool operator!=(const DispatchAllocator<U>&) const noexcept { return false; }
+};
+
+std::vector<Node, DispatchAllocator<Node>> g_nodes;
 uintptr_t* g_root = nullptr;
 uintptr_t g_inst_entry = 0;
 uintptr_t g_flow_entry = 0;
@@ -65,9 +94,6 @@ ZydisRegister cursor_reg() {
 	return host64() ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_ESI;
 }
 
-ZydisRegister scratch_di() {
-	return host64() ? ZYDIS_REGISTER_RDI : ZYDIS_REGISTER_EDI;
-}
 
 void emit_push_ctx(Buf& buf, int slot) {
 	buf.seg();
@@ -304,7 +330,7 @@ uintptr_t* table_of(uintptr_t code) {
 	return nullptr;
 }
 
-#if defined(JITVM_HOST_X64)
+#if defined(JITVM_HOST_X64) && defined(_WIN32)
 // The guest runs on the host x87/SSE state, so a guest fldcw/fninit would
 // otherwise change the control word of the calling thread for good. Keep the
 // control word that was live when the VM was entered and put it back on the
@@ -313,18 +339,14 @@ uintptr_t* table_of(uintptr_t code) {
 extern "C" void jitvm_host_fcw_save(unsigned short* out);
 extern "C" void jitvm_host_fcw_load(const unsigned short* in);
 
-thread_local uint16_t g_host_fcw = 0;
-
 void host_fcw_save() {
-	jitvm_host_fcw_save(&g_host_fcw);
+	jitvm_host_fcw_save(thread_host_fcw());
 }
 
 void host_fcw_restore() {
-	jitvm_host_fcw_load(&g_host_fcw);
+	jitvm_host_fcw_load(thread_host_fcw());
 }
-#elif defined(JITVM_HOST_X86)
-thread_local uint16_t g_host_fcw = 0;
-
+#elif defined(JITVM_HOST_X86) && defined(_WIN32)
 void host_fcw_save() {
 	unsigned short cw = 0;
 #if defined(_MSC_VER)
@@ -332,11 +354,11 @@ void host_fcw_save() {
 #else
 	__asm__ volatile("fnstcw %0" : "=m"(cw));
 #endif
-	g_host_fcw = cw;
+	*thread_host_fcw() = cw;
 }
 
 void host_fcw_restore() {
-	unsigned short cw = g_host_fcw;
+	unsigned short cw = *thread_host_fcw();
 #if defined(_MSC_VER)
 	__asm { fldcw cw }
 #else
@@ -345,7 +367,8 @@ void host_fcw_restore() {
 }
 #endif
 
-#if defined(JITVM_HOST_X86) || defined(JITVM_HOST_X64)
+#if (defined(JITVM_HOST_X86) || defined(JITVM_HOST_X64))
+#if defined(_WIN32)
 void emit_call_helper(Buf& buf, void (*fn)()) {
 	buf.b(0xE8);
 	uint8_t* at = buf.p;
@@ -353,9 +376,16 @@ void emit_call_helper(Buf& buf, void (*fn)()) {
 	int32_t rel = (int32_t)((intptr_t)fn - (intptr_t)(at + 4));
 	memcpy(at, &rel, 4);
 }
+#endif
 
 void emit_host_fcw_save(Buf& buf) {
-#if defined(JITVM_HOST_X64)
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+	// Store x87 control word directly in the per-thread context block (offset 0x80)
+	// without touching RSP, Red Zone, flags, or any GPR.
+	buf.seg();
+	buf.raw("\xD9\x3C\x25", 3);
+	buf.d(0x80u);
+#elif defined(JITVM_HOST_X64)
 	// Save flags and every GPR, align the stack for a C call, invoke the
 	// helper, then restore the exact frame. RBP is used as the frame pointer
 	// and the helper preserves it.
@@ -370,6 +400,10 @@ void emit_host_fcw_save(Buf& buf) {
 	buf.raw("\x48\x89\xEC", 3);
 	emit_popa(buf);
 	buf.b(0x9D);
+#elif !defined(_WIN32)
+	buf.seg();
+	buf.raw("\xD9\x3D", 2);
+	buf.d(0x80u);
 #else
 	buf.b(0x9C);
 	buf.b(0x60);
@@ -380,7 +414,11 @@ void emit_host_fcw_save(Buf& buf) {
 }
 
 void emit_host_fcw_restore(Buf& buf) {
-#if defined(JITVM_HOST_X64)
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+	buf.seg();
+	buf.raw("\xD9\x2C\x25", 3);
+	buf.d(0x80u);
+#elif defined(JITVM_HOST_X64)
 	buf.b(0x9C);
 	emit_pusha(buf);
 	buf.raw("\x48\x89\xE5", 3);
@@ -392,6 +430,10 @@ void emit_host_fcw_restore(Buf& buf) {
 	buf.raw("\x48\x89\xEC", 3);
 	emit_popa(buf);
 	buf.b(0x9D);
+#elif !defined(_WIN32)
+	buf.seg();
+	buf.raw("\xD9\x2D", 2);
+	buf.d(0x80u);
 #else
 	buf.b(0x9C);
 	buf.b(0x60);
@@ -795,9 +837,8 @@ namespace {
 uintptr_t make_clean_exit() {
 	Buf buf = begin_code(256);
 	emit_host_fcw_restore(buf);
-	emit_push_ctx(buf, SLOT_IP);
 	emit_mov_reg_ctx(buf, cursor_reg(), SLOT_RSI);
-	buf.b(0xC3);
+	emit_jmp_ctx(buf, SLOT_IP);
 	finish_code(buf);
 	return (uintptr_t)buf.start;
 }
@@ -831,6 +872,10 @@ uintptr_t make_enter() {
 	Buf buf = begin_code(512);
 	emit_host_fcw_save(buf);
 	emit_mov_ctx_reg(buf, SLOT_RSI, cursor_reg());
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+	// Skip 128-byte Red Zone before touching RSP with pushfq/push/call.
+	buf.raw("\x48\x8D\x64\x24\x80", 5);
+#endif
 	buf.b(0x9C);
 	emit_cmp_ctx_zero(buf, SLOT_STACK);
 	buf.b(0x75);
@@ -867,6 +912,10 @@ uintptr_t make_enter() {
 	}
 	*j2 = (uint8_t)(buf.p - (j2 + 1));
 	buf.b(0x9D);
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+	// Restore RSP without clobbering flags (LEA does not modify RFLAGS).
+	buf.raw("\x48\x8D\xA4\x24\x80\x00\x00\x00", 8);
+#endif
 	emit_jmp_rel(buf, g_inst_entry);
 	finish_code(buf);
 	return (uintptr_t)buf.start;

@@ -63,7 +63,8 @@ CSYM(jitvm_run_vm):
 	push edi
 	mov CSYM(g_saved_rsp), esp
 	mov esp, CSYM(g_guest_stack_top)
-	push CSYM(jitvm_vm_resume)
+	lea eax, [CSYM(jitvm_vm_resume)]
+	push eax
 	call CSYM(load_regs)
 	jmp dword ptr CSYM(g_enter_proc)
 
@@ -75,3 +76,7 @@ CSYM(jitvm_vm_resume):
 	pop ebp
 	pop ebx
 	ret
+
+#if defined(__linux__) && defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

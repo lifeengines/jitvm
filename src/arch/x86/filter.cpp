@@ -53,13 +53,18 @@ struct FilterCode {
 };
 
 FilterCode* emit_filter(uintptr_t start, uintptr_t end, int outside, uintptr_t match, uintptr_t unmatch) {
-	Buf buf = begin_code(160);
+	Buf buf = begin_code(200);
 	if (!buf.start)
 		return nullptr;
 	FilterCode local;
 	memset(&local, 0, sizeof(local));
 	local.proc = buf.start;
 	ZydisRegister cursor = host64() ? ZYDIS_REGISTER_RSI : ZYDIS_REGISTER_ESI;
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+	// Switch to private VM stack to avoid clobbering the 128-byte Red Zone.
+	emit_mov_ctx_reg(buf, SLOT_TMP1, ZYDIS_REGISTER_RSP);
+	emit_mov_reg_ctx(buf, ZYDIS_REGISTER_RSP, SLOT_STACK);
+#endif
 	buf.b(0x9C);
 	emit_mov_reg_ctx(buf, cursor, SLOT_IP);
 	if (host64()) {
@@ -105,10 +110,20 @@ FilterCode* emit_filter(uintptr_t start, uintptr_t end, int outside, uintptr_t m
 			buf.q(unmatch);
 			patch_rel(to_join, buf.p);
 		}
+#if defined(JITVM_HOST_X64) && !defined(_WIN32)
+		emit_mov_ctx_reg(buf, SLOT_TMP2, ZYDIS_REGISTER_RDI);
+		buf.b(0x5F);
+		buf.b(0x9D);
+		emit_mov_reg_ctx(buf, ZYDIS_REGISTER_RSP, SLOT_TMP1);
+		buf.seg();
+		buf.raw("\xFF\x24\x25", 3);
+		buf.d(ctx_off(SLOT_TMP2));
+#else
 		buf.raw("\x48\x87\x7C\x24\x08", 5);
 		buf.raw("\x48\x87\x3C\x24", 4);
 		buf.b(0x9D);
 		buf.b(0xC3);
+#endif
 	} else {
 		emit_abs_rdi(buf, start, &local.start_off);
 		buf.raw(outside ? "\x0F\x82" : "\x0F\x86", 2);
@@ -178,8 +193,10 @@ extern "C" jitvm_x86_range_filter* jitvm_x86_range_filter_create(uintptr_t start
 	if (!code)
 		return nullptr;
 	jitvm_x86_range_filter* filter = (jitvm_x86_range_filter*)jitvm::mem_alloc(sizeof(jitvm_x86_range_filter));
-	if (!filter)
+	if (!filter) {
+		jitvm::mem_free(code);
 		return nullptr;
+	}
 	filter->code = code;
 	filter->start = start;
 	filter->end = end;
@@ -212,7 +229,7 @@ extern "C" void jitvm_x86_range_filter_set_range(jitvm_x86_range_filter* filter,
 	filter->end = end;
 	memcpy(filter->code->proc + filter->code->start_off, &start, sizeof(start));
 	memcpy(filter->code->proc + filter->code->end_off, &end, sizeof(end));
-	jitvm::code_flush(filter->code->proc, 160);
+	jitvm::code_flush(filter->code->proc, 200);
 }
 
 extern "C" void jitvm_x86_range_filter_set_targets(jitvm_x86_range_filter* filter, uintptr_t match, uintptr_t unmatch) {
@@ -228,7 +245,7 @@ extern "C" void jitvm_x86_range_filter_set_targets(jitvm_x86_range_filter* filte
 		memcpy(proc + filter->code->match_off, &mrel, 4);
 		memcpy(proc + filter->code->unmatch_off, &urel, 4);
 	}
-	jitvm::code_flush(proc, 160);
+	jitvm::code_flush(proc, 200);
 }
 
 extern "C" uintptr_t jitvm_x86_range_filter_start(const jitvm_x86_range_filter* filter) {

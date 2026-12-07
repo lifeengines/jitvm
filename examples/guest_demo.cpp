@@ -1,5 +1,9 @@
 #include <jitvm/jitvm.h>
+#if defined(JITVM_HOST_AARCH64)
+#include <jitvm/jitvm_aarch64.h>
+#else
 #include <jitvm/jitvm_x86.h>
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -110,15 +114,21 @@ extern "C" NOINLINE int GUESTCALL guest_work(int seed, int* data) {
 	return acc;
 }
 
+#if defined(_WIN32)
 extern "C" NOINLINE int GUESTCALL guest_box(void) {
 	return MessageBoxW(nullptr, L"这是在模拟执行里调用的 MessageBox", L"jitvm", MB_OK);
 }
+#endif
 
 #if defined(_MSC_VER)
 #pragma optimize("", on)
 #endif
 
 struct DemoRegs {
+#if defined(JITVM_HOST_AARCH64)
+	uint64_t x[31];
+	uint64_t nzcv;
+#else
 	uintptr_t rax;
 	uintptr_t rcx;
 	uintptr_t rdx;
@@ -138,6 +148,7 @@ struct DemoRegs {
 	uintptr_t r15;
 #endif
 	uintptr_t rflags;
+#endif
 };
 
 extern "C" {
@@ -148,6 +159,9 @@ uintptr_t demo_saved_rsp = 0;
 void demo_run_vm();
 void demo_vm_resume();
 }
+
+#if defined(_WIN32)
+
 
 static uint8_t* g_stack_mem;
 static const size_t g_stack_size = 8u << 20;
@@ -416,3 +430,113 @@ int main() {
 		printf("  [%02d] 第 %d 步 %s\n", i, g_mods[i].step, g_mods[i].name);
 	return g_regs.rax == IDOK ? 0 : 1;
 }
+
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+
+static uint8_t* g_stack_mem = nullptr;
+static const size_t g_stack_size = 8 * 1024 * 1024;
+static int g_steps = 0;
+static int g_flows = 0;
+
+static void on_guest(jitvm_guest_state* state) {
+#if defined(JITVM_HOST_AARCH64)
+	if (!state || !state->regs.aarch64)
+		return;
+	uintptr_t rip = (uintptr_t)state->regs.aarch64->pc;
+#else
+	if (!state || !state->regs.x86)
+		return;
+	uintptr_t rip = (uintptr_t)state->regs.x86->rip;
+#endif
+	if (rip == (uintptr_t)demo_vm_resume) {
+		jitvm_set_exit_flag();
+		return;
+	}
+	g_steps++;
+}
+
+static void on_flow(jitvm_guest_state* state) {
+#if defined(JITVM_HOST_AARCH64)
+	if (state && state->regs.aarch64 && (uintptr_t)state->regs.aarch64->pc == (uintptr_t)demo_vm_resume) {
+		jitvm_set_exit_flag();
+		return;
+	}
+#else
+	(void)state;
+#endif
+	g_flows++;
+}
+
+int main() {
+	void* raw = mmap(nullptr, g_stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (raw == MAP_FAILED) {
+		printf("guest stack mmap failed\n");
+		return 1;
+	}
+	g_stack_mem = (uint8_t*)raw;
+	demo_stack_top = ((uintptr_t)g_stack_mem + g_stack_size - 0x400) & ~(uintptr_t)15;
+#if !defined(JITVM_HOST_AARCH64)
+	demo_stack_top -= sizeof(void*);
+#endif
+
+	jitvm_config cfg = {};
+#if defined(JITVM_HOST_X64)
+	cfg.machine = JITVM_MACHINE_X64;
+#elif defined(JITVM_HOST_X86)
+	cfg.machine = JITVM_MACHINE_X86;
+#elif defined(JITVM_HOST_AARCH64)
+	cfg.machine = JITVM_MACHINE_AARCH64;
+#else
+	printf("unsupported host architecture\n");
+	return 1;
+#endif
+	cfg.on_inst = on_guest;
+	cfg.on_flow = on_flow;
+	jitvm_enter_fn enter = jitvm_init(&cfg);
+	if (!enter) {
+		printf("jitvm_init failed %d\n", jitvm_init_status());
+		return 1;
+	}
+	jitvm_clear_exit_flag();
+
+	int native_data[kItems] = {11, -22, 33, -44, 55, 66, -77, 88};
+	int vm_data[kItems] = {11, -22, 33, -44, 55, 66, -77, 88};
+	int native_ret = guest_work(7, native_data);
+
+	DemoRegs regs;
+	memset(&regs, 0, sizeof(regs));
+#if defined(JITVM_HOST_AARCH64)
+	regs.x[0] = 7;
+	regs.x[1] = (uintptr_t)vm_data;
+#elif defined(__x86_64__)
+	regs.rflags = 0x202;
+	regs.rdi = 7;
+	regs.rsi = (uintptr_t)vm_data;
+#else
+	regs.rflags = 0x202;
+	// 32-bit cdecl: arguments on guest stack above return address
+	demo_stack_top -= 8;
+	uint32_t* args = (uint32_t*)demo_stack_top;
+	args[0] = 7;
+	args[1] = (uint32_t)(uintptr_t)vm_data;
+#endif
+	demo_regs_ptr = &regs;
+	demo_enter_proc = (void*)enter;
+	jitvm_set_guest_ip((uintptr_t)guest_work);
+
+	demo_run_vm();
+
+#if defined(JITVM_HOST_AARCH64)
+	int vm_ret = (int)regs.x[0];
+#else
+	int vm_ret = (int)regs.rax;
+#endif
+	int same = (vm_ret == native_ret) && (memcmp(native_data, vm_data, sizeof(native_data)) == 0);
+	printf("guest_work native=%d vm=%d match=%d steps=%d flows=%d\n",
+		native_ret, vm_ret, same, g_steps, g_flows);
+	munmap(g_stack_mem, g_stack_size);
+	return same ? 0 : 1;
+}
+#endif
